@@ -105,6 +105,7 @@ public class DevItem : INotifyPropertyChanged {
     public bool Msi { get; set; }
     public bool MsiKeyPresent { get; set; }
     public bool MsiActive { get; set; }
+    public bool Disabled { get; set; }      // disabled in Device Manager (problem code 22)
     public int Limit { get; set; }
     public int Priority { get; set; }
     public int Policy { get; set; }
@@ -176,6 +177,15 @@ public static class Pnp {
     [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode)] static extern int CM_Get_Device_ID_List_SizeW(out uint len, string filter, uint fl);
     [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode)] static extern int CM_Get_Device_ID_ListW(string filter, char[] buf, uint len, uint fl);
     [DllImport("cfgmgr32.dll", CharSet=CharSet.Unicode)] static extern int CM_Get_DevNode_PropertyW(uint dn, ref DEVPROPKEY key, out uint type, byte[] buf, ref uint size, uint fl);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_DevNode_Status(out uint status, out uint problem, uint dn, uint fl);
+
+    // True when the device was disabled (Device Manager > Disable device): has a problem, and the problem is CM_PROB_DISABLED (22).
+    public static bool IsDisabled(string id) {
+        uint dn, status, problem;
+        if (CM_Locate_DevNodeW(out dn, id, 0) != 0) return false;
+        if (CM_Get_DevNode_Status(out status, out problem, dn, 0) != 0) return false;
+        return (status & 0x400) != 0 && problem == 22;   // 0x400 = DN_HAS_PROBLEM
+    }
 
     // All present device instance IDs under an enumerator (PCI, USB, HID ...).
     public static string[] List(string enumerator) {
@@ -833,7 +843,14 @@ function Update-DeviceButtons {
     $nSel = @($ui.lst.SelectedItems | Where-Object { -not $_.IsUsbChild }).Count
     $ui.btnRestoreOrig.IsEnabled = [bool]$ok
     $prot = $real -and $script:protectedIds -and $script:protectedIds.ContainsKey($script:cur.DeviceId)
-    $ui.btnRestartDev.IsEnabled = [bool]($real -and -not $prot)
+    $dis = $real -and $script:cur.Disabled
+    # One button, two jobs: "Disable device" normally, "Enable device" once the device is disabled.
+    $ui.btnDisableDev.Content = if ($dis) { 'Enable device' } else { 'Disable device' }
+    $ui.btnDisableDev.IsEnabled = [bool]($real -and ($dis -or -not $prot))
+    $ui.btnDisableDev.ToolTip = if ($dis) { 'Enable this device again, like right-clicking it in Device Manager and choosing Enable device.' }
+        elseif ($prot) { 'Disable is blocked for this device: ' + $script:protectedIds[$script:cur.DeviceId] + '. Disabling it could freeze or crash Windows.' }
+        else { 'Disable this device, like right-clicking it in Device Manager and choosing Disable device.' }
+    $ui.btnRestartDev.IsEnabled = [bool]($real -and -not $prot -and -not $dis)
     $ui.btnRestartDev.ToolTip = if ($prot) { 'Restart is blocked for this device: ' + $script:protectedIds[$script:cur.DeviceId] + '. Restarting it could freeze or crash Windows - reboot instead.' } else { 'Restart this device so saved settings take effect without a reboot. Anything depending on it drops briefly.' }
     $ui.btnRegedit.IsEnabled = [bool]$real
     $ui.btnApplySel.IsEnabled = ($nSel -gt 1)
@@ -1350,9 +1367,10 @@ function Get-Devices {
         $item.IrqCount = $irqs.Count
         $item.Irq = if ($irqs.Count) { ($irqs -join ', ') } else { 'none' }
         $item.MsiActive = [bool]($irqs | Where-Object { $_ -lt 0 })
+        $item.Disabled = [Pnp]::IsDisabled($d.DeviceID)
 
         Read-ItemState $item
-        $item.Badge = if ($item.MsiActive) { 'MSI' } elseif ($irqs.Count) { 'LINE' } else { '-' }
+        $item.Badge = if ($item.Disabled) { 'OFF' } elseif ($item.MsiActive) { 'MSI' } elseif ($irqs.Count) { 'LINE' } else { '-' }
 
         $item.IsUsbController = $controllerIds.ContainsKey($item.DeviceId)
         $cat = Get-DeviceCategory $item.Name $item.IsUsbController
@@ -1737,7 +1755,7 @@ $script:scanTimer.Add_Tick({
         <Grid>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Left">
             <Button x:Name="btnRestoreOrig" Content="Restore original" Style="{StaticResource Ghost}" Margin="0,0,8,0" Padding="14,9"/>
-            <Button x:Name="btnReset" Content="Reset to default" Style="{StaticResource Ghost}" Margin="0,0,8,0" Padding="14,9"/>
+            <Button x:Name="btnDisableDev" Content="Disable device" Style="{StaticResource Ghost}" Margin="0,0,8,0" Padding="14,9" ToolTip="Disable this device, like right-clicking it in Device Manager and choosing Disable device."/>
             <Button x:Name="btnRestartDev" Content="Restart device" Style="{StaticResource Ghost}" Padding="14,9" ToolTip="Restart this device so saved settings take effect without a reboot. Anything depending on it drops briefly."/>
           </StackPanel>
           <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
@@ -1771,7 +1789,7 @@ $ui = @{}
 foreach ($n in 'btnRefresh','txtSearch','cmbFilter','lst','detail','lblName','lblId','lblTopo','lblNote','lblIrq','lblMode','lblAlloc','chkMsi','lblKey','txtLimit',
                'cmbPrio','cmbPolicy','lblCpuTopo','wrapSets','wrapCores','wrapLive','cmbMetric','chkLive','lblLive','lblCoreHint','btnRevert','btnApply','status',
                'lblBase','btnBackup','btnRestoreAll','btnUndo','btnExportReg','btnReport','cmbProfile','btnProfSave','btnProfApply','btnProfImport',
-               'btnProfExport','btnProfDelete','btnRestoreOrig','btnReset','btnRestartDev','btnRegedit','btnApplySel','bannerDrift','lblDrift',
+               'btnProfExport','btnProfDelete','btnRestoreOrig','btnDisableDev','btnRestartDev','btnRegedit','btnApplySel','bannerDrift','lblDrift',
                'btnDriftApply','btnDriftDismiss') {
     $ui[$n] = $win.FindName($n)
     if (-not $ui[$n]) { Write-Log "UI element missing: $n" }
@@ -1787,7 +1805,7 @@ $win.Dispatcher.Add_UnhandledException({
 })
 
 # Buttons that need data stay off until the first scan has finished.
-foreach ($n in 'btnBackup','btnRestoreAll','btnExportReg','btnRestoreOrig','btnRestartDev','btnUndo','btnRegedit','btnApplySel','btnReport') { $ui[$n].IsEnabled = $false }
+foreach ($n in 'btnBackup','btnRestoreAll','btnExportReg','btnRestoreOrig','btnDisableDev','btnRestartDev','btnUndo','btnRegedit','btnApplySel','btnReport') { $ui[$n].IsEnabled = $false }
 
 $prioNames   = @('Undefined (default)', 'Low', 'Normal', 'High')
 $policyNames = @('Machine default', 'All close processors', 'One close processor', 'All processors in machine', 'Specified processors', 'Spread messages across all processors')
@@ -2038,7 +2056,7 @@ function Load-Item($it) {
         $ui.lblNote.Visibility = [Windows.Visibility]::Collapsed
     }
     $ui.lblIrq.Text = $it.Irq
-    $ui.lblMode.Text = if ($it.MsiActive) { 'MSI / MSI-X' } elseif ($it.IrqCount) { 'Line-based' } else { 'No interrupt resource' }
+    $ui.lblMode.Text = if ($it.Disabled) { 'Disabled' } elseif ($it.MsiActive) { 'MSI / MSI-X' } elseif ($it.IrqCount) { 'Line-based' } else { 'No interrupt resource' }
     $ui.lblAlloc.Text = [string]$it.IrqCount
     $ui.chkMsi.IsChecked = $it.Msi
     $ui.lblKey.Text = if ($it.MsiKeyPresent) { 'MSI registry key present' } else { 'No MSI registry key yet (created on apply)' }
@@ -2084,7 +2102,7 @@ function Update-Filter {
     }
     foreach ($d in $script:devices) {
         if ($d.IsUsbChild) { continue }
-        if ($d.IrqCount -eq 0) { continue }
+        if ($d.IrqCount -eq 0 -and -not $d.Disabled) { continue }   # disabled devices have no IRQ but must stay listed so they can be enabled again
         $okMode = switch ($mode) {
             1 { $d.Badge -eq 'MSI' }
             2 { $d.Badge -eq 'LINE' }
@@ -2300,25 +2318,50 @@ $ui.btnApplySel.Add_Click({
     $ui.status.Text += $note
 })
 
-# ---------- reset to Windows default ----------
-$ui.btnReset.Add_Click({
+# ---------- disable / enable a device (same as Device Manager > Disable device / Enable device) ----------
+$ui.btnDisableDev.Add_Click({
     $it = $script:cur
     if (-not $it -or $it.IsUsbChild) { return }
-    $msg = "Reset '$($it.Name)' to Windows defaults?`n`nThis removes the MSI setting, message limit, interrupt priority and affinity policy values for this device, so the driver and Windows decide. A reboot is needed for it to take effect."
-    if ([Windows.MessageBox]::Show($win, $msg, 'Interrupt Warden - reset to default', 'YesNo', 'Question') -ne 'Yes') { return }
-    if (-not (Confirm-Baseline)) { return }
+    $enabling = [bool]$it.Disabled
+    if (-not $enabling -and $script:protectedIds -and $script:protectedIds.ContainsKey($it.DeviceId)) {
+        [Windows.MessageBox]::Show($win, "Disabling '$($it.Name)' is blocked because $($script:protectedIds[$it.DeviceId]).`n`nDisabling it could freeze or crash Windows.", 'Interrupt Warden - disable blocked', 'OK', 'Stop') | Out-Null
+        return
+    }
+    if ($enabling) {
+        $msg = "Enable '$($it.Name)'?`n`nWindows will start the device again and it picks up any settings you saved with Apply."
+        if ([Windows.MessageBox]::Show($win, $msg, 'Interrupt Warden - enable device', 'YesNo', 'Question') -ne 'Yes') { return }
+    } else {
+        $kids = @($script:devices | Where-Object { $_.IsUsbChild -and $_.ParentControllerId -eq $it.DeviceId -and $_.Name -notlike 'Hub:*' } | ForEach-Object { $_.Name })
+        $msg = "Disable '$($it.Name)'?`n`n"
+        if ($kids.Count) { $msg += "These devices will disconnect until it is enabled again:`n  - " + ($kids -join "`n  - ") + "`n`n" }
+        if ($it.IsUsbController) { $msg += "Keyboard or mouse on this controller will stop working. Make sure you have another way to control the PC.`n`n" }
+        elseif ($it.Category -eq 'System and bridges') { $msg += "Devices connected through a bridge or root port can disappear with it.`n`n" }
+        elseif ($it.Name -match 'NVM Express|NVMe|SATA|AHCI|RAID|Storage') { $msg += "This is a storage controller. It does not host your system drive, but anything using its drives will stop. Save your work first.`n`n" }
+        elseif ($it.Name -match 'GeForce|Radeon|NVIDIA|Display|Graphics|VGA') { $msg += "Running games or GPU apps may crash.`n`n" }
+        elseif ($it.Name -match 'Ethernet|Network|Wi-?Fi|Wireless|NIC|Gigabit') { $msg += "Network connections will drop.`n`n" }
+        elseif ($it.Name -match 'Audio') { $msg += "Audio will stop.`n`n" }
+        $msg += "You can enable it again here (select the device and click Enable device) or in Device Manager."
+        if ([Windows.MessageBox]::Show($win, $msg, 'Interrupt Warden - disable device', 'YesNo', 'Warning') -ne 'Yes') { return }
+    }
+    $verb = if ($enabling) { 'enable' } else { 'disable' }
+    $win.Cursor = [Windows.Input.Cursors]::Wait
     try {
-        New-Batch
-        Write-History $it.DeviceId $it.Name 'reset-to-default'
-        $blank = [pscustomobject]@{ id = $it.DeviceId; msiKey = $false; apKey = $false; msi = $null; limit = $null; priority = $null; policy = $null; mask = $null }
-        Set-RegState $blank
-        Set-Pending $it.DeviceId $true
-        Refresh-Item $it
-        $note = Disable-ProfileIfChanged $it.DeviceId
-        $ui.status.Text = "'$($it.Name)' reset to Windows defaults. Reboot (or restart the device) for it to take effect.$note"
+        $ui.status.Text = if ($enabling) { "Enabling '$($it.Name)'..." } else { "Disabling '$($it.Name)'..." }
+        $out = (& "$env:SystemRoot\System32\pnputil.exe" "/$verb-device" $it.DeviceId 2>&1 | Out-String).Trim()
+        $code = $LASTEXITCODE
+        Start-Sleep -Seconds 2
+        $ok = ($code -eq 0 -or $code -eq 3010)   # 3010 = done, but Windows wants a reboot to finish
+        if ($ok) { Write-Log "Device ${verb}d: $($it.DeviceId) ($($it.Name)), pnputil exit $code" }
+        if ($ok -and $enabling) { Set-Pending $it.DeviceId $false }   # starting the device loads its saved settings
+        Start-DeviceScan $false
+        $ui.status.Text = if ($ok) {
+            "'$($it.Name)' ${verb}d." + $(if ($code -eq 3010) { ' Windows needs a reboot to finish.' } else { '' })
+        } else { "Could not $verb '$($it.Name)' (pnputil exit $code): $out" }
     } catch {
-        Write-Log "Reset failed for $($it.DeviceId): $($_.Exception.ToString())"
-        $ui.status.Text = "Failed: $($_.Exception.Message)"
+        Write-Log "Device $verb failed for $($it.DeviceId): $($_.Exception.ToString())"
+        $ui.status.Text = "Could not $verb the device: $($_.Exception.Message)"
+    } finally {
+        $win.Cursor = $null
     }
 })
 
@@ -2472,11 +2515,11 @@ function New-Report {
             [void]$sb.AppendLine(('      ' + (' ' * (2 * $d.IndentLevel)) + '- ' + $d.Name))
             continue
         }
-        if ($d.IrqCount -eq 0) { continue }
+        if ($d.IrqCount -eq 0 -and -not $d.Disabled) { continue }
         if ($d.Category -ne $lastCat) { [void]$sb.AppendLine(''); [void]$sb.AppendLine("== $($d.Category) =="); $lastCat = $d.Category }
         $ven = ''
         if ($d.DeviceId -match 'VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})') { $ven = " [$($Matches[1]):$($Matches[2])]" }
-        $mode = if ($d.MsiActive) { "MSI x$($d.IrqCount)" } else { "LINE irq $($d.Irq)" }
+        $mode = if ($d.Disabled) { 'DISABLED' } elseif ($d.MsiActive) { "MSI x$($d.IrqCount)" } else { "LINE irq $($d.Irq)" }
         $prio = $prioNames[[Math]::Min([Math]::Max($d.Priority, 0), 3)]
         $pol = $policyNames[[Math]::Min([Math]::Max($d.Policy, 0), 5)]
         $line = "{0,-34} {1}{2}" -f $mode, $d.Name, $ven
